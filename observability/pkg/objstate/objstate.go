@@ -20,9 +20,12 @@ package objstate
 import (
 	"context"
 	"fmt"
+	"math"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/prometheus/otlptranslator"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
@@ -69,6 +72,7 @@ type Timestamp struct{ inst metric.Float64Observable }
 // "tracked but never transitioned" stays expressible.
 type Enum struct {
 	inst   metric.Float64Observable
+	name   string
 	key    string
 	values []string
 }
@@ -123,14 +127,55 @@ func NewSet(meter metric.Meter, identityKeys ...string) (*Set, error) {
 	}, nil
 }
 
-func (s *Set) reserve(name string) error {
+// promNamer mirrors the Prometheus reader's translation (as publisher's
+// CustomMetrics does): a counter is served as name+"_total", so "x" and
+// "x_total" would be one /metrics family and break every scrape.
+var promNamer = otlptranslator.NewMetricNamer("", otlptranslator.UnderscoreEscapingWithSuffixes)
+
+// reserve claims name and the name it will carry on /metrics, returning the
+// claimed keys for release. Called under regMu.
+func (s *Set) reserve(name string, counter bool) ([]string, error) {
 	if err := naming.ValidateMetricName(name); err != nil {
-		return err
+		return nil, err
 	}
-	if _, dup := s.names[name]; dup {
-		return fmt.Errorf("objstate: metric %q already registered on this Set", name)
+	var typ otlptranslator.MetricType = otlptranslator.MetricTypeGauge
+	if counter {
+		typ = otlptranslator.MetricTypeMonotonicCounter
 	}
-	s.names[name] = struct{}{}
+	promName, err := promNamer.Build(otlptranslator.Metric{Name: name, Type: typ})
+	if err != nil {
+		return nil, fmt.Errorf("objstate: metric %q cannot be exposed on /metrics: %w", name, err)
+	}
+	keys := []string{name}
+	if promName != name {
+		keys = append(keys, promName)
+	}
+	for _, k := range keys {
+		if _, dup := s.names[k]; dup {
+			return nil, fmt.Errorf("objstate: metric %q collides with a metric already registered on this Set (as %q)", name, k)
+		}
+	}
+	for _, k := range keys {
+		s.names[k] = struct{}{}
+	}
+	return keys, nil
+}
+
+func (s *Set) release(keys []string) {
+	for _, k := range keys {
+		delete(s.names, k)
+	}
+}
+
+// checkLabelKey rejects an instrument attribute key that would shadow an
+// identity key and so merge distinct objects into one series.
+func (s *Set) checkLabelKey(what, key string) error {
+	if err := naming.ValidateAttributeKey(key); err != nil {
+		return fmt.Errorf("objstate: %s %q: %w", what, key, err)
+	}
+	if slices.Contains(s.idKeys, key) {
+		return fmt.Errorf("objstate: %s %q is an identity key", what, key)
+	}
 	return nil
 }
 
@@ -142,18 +187,18 @@ func (s *Set) register(name, description string, counter bool,
 ) error {
 	s.regMu.Lock()
 	defer s.regMu.Unlock()
-	if err := s.reserve(name); err != nil {
+	keys, err := s.reserve(name, counter)
+	if err != nil {
 		return err
 	}
 	var inst metric.Float64Observable
-	var err error
 	if counter {
 		inst, err = s.meter.Float64ObservableCounter(name, metric.WithDescription(description))
 	} else {
 		inst, err = s.meter.Float64ObservableGauge(name, metric.WithDescription(description))
 	}
 	if err != nil {
-		delete(s.names, name)
+		s.release(keys)
 		return err
 	}
 	s.mu.Lock()
@@ -163,7 +208,7 @@ func (s *Set) register(name, description string, counter bool,
 		s.mu.Lock()
 		remove()
 		s.mu.Unlock()
-		delete(s.names, name)
+		s.release(keys)
 		_ = s.reregister() // restore the callback for the instruments that remain
 		return err
 	}
@@ -235,13 +280,20 @@ func (s *Set) Timestamp(name, description string) (*Timestamp, error) {
 // Enum registers a one-hot gauge over the closed value set, keyed by the given
 // attribute. Every object emits every value: one 1 once set, all zeros before.
 func (s *Set) Enum(name, description, key string, values ...string) (*Enum, error) {
-	if err := naming.ValidateAttributeKey(key); err != nil {
-		return nil, fmt.Errorf("objstate: enum key %q: %w", key, err)
+	if err := s.checkLabelKey("enum key", key); err != nil {
+		return nil, err
 	}
 	if len(values) == 0 {
 		return nil, fmt.Errorf("objstate: enum %q needs at least one value", name)
 	}
-	e := &Enum{key: key, values: append([]string(nil), values...)}
+	for i, v := range values {
+		// "" would make every never-set object report it, erasing the
+		// all-zero presence signal.
+		if v == "" || slices.Contains(values[:i], v) {
+			return nil, fmt.Errorf("objstate: enum %q: values must be non-empty and distinct, got %q", name, values)
+		}
+	}
+	e := &Enum{name: name, key: key, values: append([]string(nil), values...)}
 	if err := s.register(name, description, false,
 		func(i metric.Float64Observable) { e.inst = i; s.enums = append(s.enums, e) },
 		func() { s.enums = s.enums[:len(s.enums)-1] }); err != nil {
@@ -253,8 +305,8 @@ func (s *Set) Enum(name, description, key string, values ...string) (*Enum, erro
 // Condition registers a 0/1 gauge carrying its current reason under the given
 // attribute key - one reason series per object, absent until set.
 func (s *Set) Condition(name, description, reasonKey string) (*Condition, error) {
-	if err := naming.ValidateAttributeKey(reasonKey); err != nil {
-		return nil, fmt.Errorf("objstate: condition reason key %q: %w", reasonKey, err)
+	if err := s.checkLabelKey("condition reason key", reasonKey); err != nil {
+		return nil, err
 	}
 	c := &Condition{key: reasonKey}
 	if err := s.register(name, description, false,
@@ -278,34 +330,63 @@ func (s *Set) Counter(name, description string) (*Counter, error) {
 }
 
 // State is the write surface inside Put. It is valid only while fn runs;
-// writes through a State kept after Put returns are ignored.
-type State struct{ o *object }
+// writes through a State kept after Put returns are ignored. A write Put
+// cannot honour (a nil handle, an enum value outside its set) makes Put
+// return an error and leave the object's previous state in place.
+type State struct {
+	o   *object
+	err error
+}
+
+// usable reports whether a write may proceed, recording a nil handle - the
+// usual sign of a dropped registration error - as Put's error.
+func (st *State) usable(nilHandle bool, kind string) bool {
+	if st.o == nil || st.err != nil {
+		return false
+	}
+	if nilHandle {
+		st.err = fmt.Errorf("objstate: nil %s handle (was its registration error dropped?)", kind)
+		return false
+	}
+	return true
+}
 
 // Value sets a plain gauge for the object.
 func (st *State) Value(v *Value, val float64) {
-	if st.o != nil {
+	if st.usable(v == nil, "Value") {
 		st.o.values[v] = val
 	}
 }
 
-// Timestamp sets a timestamp gauge for the object.
+// Timestamp sets a timestamp gauge for the object. A zero time means never:
+// the series stays absent.
 func (st *State) Timestamp(t *Timestamp, at time.Time) {
-	if st.o != nil {
-		st.o.timestamps[t] = float64(at.Unix())
+	if !st.usable(t == nil, "Timestamp") {
+		return
 	}
+	if at.IsZero() {
+		delete(st.o.timestamps, t)
+		return
+	}
+	st.o.timestamps[t] = float64(at.Unix())
 }
 
-// Enum sets the object's current enum value. An unknown value is recorded
-// verbatim and simply matches no one-hot series - the closed set stays closed.
+// Enum sets the object's current enum value. A value outside the registered
+// set fails the Put: it would export all zeros, which reads as "never set".
 func (st *State) Enum(e *Enum, value string) {
-	if st.o != nil {
-		st.o.enums[e] = value
+	if !st.usable(e == nil, "Enum") {
+		return
 	}
+	if !slices.Contains(e.values, value) {
+		st.err = fmt.Errorf("objstate: enum %q: value %q is not one of %q", e.name, value, e.values)
+		return
+	}
+	st.o.enums[e] = value
 }
 
 // Condition sets the object's condition status and current reason.
 func (st *State) Condition(c *Condition, ok bool, reason string) {
-	if st.o != nil {
+	if st.usable(c == nil, "Condition") {
 		st.o.conditions[c] = condVal{ok: ok, reason: reason}
 	}
 }
@@ -321,6 +402,15 @@ func (s *Set) Put(id ID, extraAttrs []attribute.KeyValue, fn func(*State)) error
 	if err != nil {
 		return err
 	}
+	for i, kv := range extraAttrs {
+		k := string(kv.Key)
+		if err := s.checkLabelKey("extra attribute key", k); err != nil {
+			return err
+		}
+		if slices.ContainsFunc(extraAttrs[:i], func(o attribute.KeyValue) bool { return o.Key == kv.Key }) {
+			return fmt.Errorf("objstate: extra attribute key %q given twice", k)
+		}
+	}
 	fresh := &object{
 		id:         append(ID(nil), id...),
 		extraAttrs: append([]attribute.KeyValue(nil), extraAttrs...),
@@ -334,9 +424,24 @@ func (s *Set) Put(id ID, extraAttrs []attribute.KeyValue, fn func(*State)) error
 		st := &State{o: fresh}
 		fn(st)
 		st.o = nil
+		if st.err != nil {
+			return st.err
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for _, kv := range extraAttrs {
+		for _, e := range s.enums {
+			if string(kv.Key) == e.key {
+				return fmt.Errorf("objstate: extra attribute key %q is enum %q's key", kv.Key, e.name)
+			}
+		}
+		for _, c := range s.conditions {
+			if string(kv.Key) == c.key {
+				return fmt.Errorf("objstate: extra attribute key %q is a condition reason key", kv.Key)
+			}
+		}
+	}
 	if prev, ok := s.objects[key]; ok {
 		fresh.counters = prev.counters
 	}
@@ -348,8 +453,11 @@ func (s *Set) Put(id ID, extraAttrs []attribute.KeyValue, fn func(*State)) error
 // attributes only) if it is not tracked yet - a deletion-path reconcile may
 // count before any Put.
 func (s *Set) Add(c *Counter, id ID, delta float64) error {
-	if delta < 0 {
-		return fmt.Errorf("objstate: counter delta must be non-negative, got %v", delta)
+	if c == nil {
+		return fmt.Errorf("objstate: nil Counter handle (was its registration error dropped?)")
+	}
+	if math.IsNaN(delta) || math.IsInf(delta, 0) || delta < 0 {
+		return fmt.Errorf("objstate: counter delta must be finite and non-negative, got %v", delta)
 	}
 	key, err := s.keyFor(id)
 	if err != nil {

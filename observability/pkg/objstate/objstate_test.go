@@ -2,12 +2,15 @@ package objstate
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
@@ -226,6 +229,8 @@ func TestValidation(t *testing.T) {
 	}
 }
 
+// within fails the test when fn has not returned by the deadline - the
+// deadlock regressions below hang forever instead of failing otherwise.
 func within(t *testing.T, d time.Duration, fn func()) {
 	t.Helper()
 	done := make(chan struct{})
@@ -237,6 +242,9 @@ func within(t *testing.T, d time.Duration, fn func()) {
 	}
 }
 
+// Registration calls the meter, which takes the SDK pipeline lock; a
+// collection holds that lock while observe waits on the Set. Registering
+// while a scrape runs must not deadlock the two.
 func TestRegisterWhileCollectingDoesNotDeadlock(t *testing.T) {
 	h := newHarness(t, "name")
 	if err := h.set.Put(ID{"a"}, nil, nil); err != nil {
@@ -268,6 +276,7 @@ func TestRegisterWhileCollectingDoesNotDeadlock(t *testing.T) {
 	<-collecting
 }
 
+// fn is caller code: calling back into the Set from it must not deadlock.
 func TestSetCallInsidePutDoesNotDeadlock(t *testing.T) {
 	h := newHarness(t, "name")
 	reconciles, err := h.set.Counter("reconciles", "r")
@@ -286,6 +295,167 @@ func TestSetCallInsidePutDoesNotDeadlock(t *testing.T) {
 	}
 }
 
+// A nil handle (a dropped registration error) is rejected where it is used,
+// not left to panic inside a scrape goroutine and kill the process.
+func TestNilHandlesAreRejected(t *testing.T) {
+	h := newHarness(t, "name")
+	cases := map[string]func(*State){
+		"value":     func(st *State) { st.Value(nil, 1) },
+		"timestamp": func(st *State) { st.Timestamp(nil, time.Unix(1, 0)) },
+		"enum":      func(st *State) { st.Enum(nil, "x") },
+		"condition": func(st *State) { st.Condition(nil, true, "r") },
+	}
+	for name, fn := range cases {
+		if err := h.set.Put(ID{"a"}, nil, fn); err == nil {
+			t.Errorf("%s: nil handle must make Put fail", name)
+		}
+	}
+	if err := h.set.Inc(nil, ID{"a"}); err == nil {
+		t.Error("nil counter must make Add fail")
+	}
+	var rm metricdata.ResourceMetrics
+	if err := h.reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+}
+
+// Per-object attribute keys must not collide: attribute.NewSet keeps the last
+// duplicate, so a shadowed identity key merges two objects into one series.
+func TestAttributeKeysCannotCollide(t *testing.T) {
+	h := newHarness(t, "name", "namespace")
+	if _, err := h.set.Enum("e_bad", "e", "namespace", "A"); err == nil {
+		t.Error("enum key equal to an identity key must be rejected")
+	}
+	if _, err := h.set.Condition("c_bad", "c", "name"); err == nil {
+		t.Error("condition reason key equal to an identity key must be rejected")
+	}
+	if _, err := h.set.Enum("status", "e", "status", "A"); err != nil {
+		t.Fatalf("Enum: %v", err)
+	}
+	if _, err := h.set.Condition("ready", "c", "reason"); err != nil {
+		t.Fatalf("Condition: %v", err)
+	}
+	for name, extra := range map[string][]attribute.KeyValue{
+		"identity key":  {attribute.String("namespace", "x")},
+		"enum key":      {attribute.String("status", "x")},
+		"reason key":    {attribute.String("reason", "x")},
+		"duplicate key": {attribute.String("kind", "a"), attribute.String("kind", "b")},
+		"invalid key":   {attribute.String("bad-key", "x")},
+	} {
+		if err := h.set.Put(ID{"a", "ns1"}, extra, nil); err == nil {
+			t.Errorf("extra attribute with %s must be rejected", name)
+		}
+	}
+}
+
+// A counter counted before the first Put keeps its labels across that Put
+// (or increase() loses counts), and an object only ever counted emits no
+// all-zero enum presence (or the "never executed" alert fires for it).
+// A counter is served as name_total on /metrics; a second metric claiming
+// that name breaks every scrape, so registration rejects it.
+func TestPrometheusNameCollisionsAreRejected(t *testing.T) {
+	h := newHarness(t, "name")
+	if _, err := h.set.Counter("x_reconciles", "c"); err != nil {
+		t.Fatalf("Counter: %v", err)
+	}
+	if _, err := h.set.Value("x_reconciles_total", "v"); err == nil {
+		t.Error("gauge named like a counter's _total family must be rejected")
+	}
+	if _, err := h.set.Value("y_total", "v"); err != nil {
+		t.Fatalf("Value: %v", err)
+	}
+	if _, err := h.set.Counter("y", "c"); err == nil {
+		t.Error("counter whose _total family is taken must be rejected")
+	}
+}
+
+// An unknown enum value would export all zeros, which reads as "never
+// executed"; Put rejects it and keeps the previous state.
+func TestUnknownEnumValueIsRejected(t *testing.T) {
+	h := newHarness(t, "name")
+	status, err := h.set.Enum("status", "e", "status", "A", "B")
+	if err != nil {
+		t.Fatalf("Enum: %v", err)
+	}
+	if err := h.set.Put(ID{"a"}, nil, func(st *State) { st.Enum(status, "A") }); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if err := h.set.Put(ID{"a"}, nil, func(st *State) { st.Enum(status, "C") }); err == nil {
+		t.Fatal("unknown enum value must make Put fail")
+	}
+	if got := h.collect(t, "status"); got[enc(attribute.String("name", "a"), attribute.String("status", "A"))] != 1 {
+		t.Fatalf("rejected Put must keep the previous state: %v", got)
+	}
+	if _, err := h.set.Enum("e_empty", "e", "k", "A", ""); err == nil {
+		t.Error("empty enum value must be rejected")
+	}
+	if _, err := h.set.Enum("e_dupe", "e", "k", "A", "A"); err == nil {
+		t.Error("duplicate enum value must be rejected")
+	}
+}
+
+// A zero time is "never", not year 1: the series stays absent.
+func TestZeroTimestampStaysAbsent(t *testing.T) {
+	h := newHarness(t, "name")
+	ts, err := h.set.Timestamp("ts", "t")
+	if err != nil {
+		t.Fatalf("Timestamp: %v", err)
+	}
+	if err := h.set.Put(ID{"a"}, nil, func(st *State) { st.Timestamp(ts, time.Time{}) }); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if got := h.collect(t, "ts"); len(got) != 0 {
+		t.Fatalf("zero time must leave the series absent, got %v", got)
+	}
+}
+
+func TestCounterRejectsNonFiniteDelta(t *testing.T) {
+	h := newHarness(t, "name")
+	c, err := h.set.Counter("c", "c")
+	if err != nil {
+		t.Fatalf("Counter: %v", err)
+	}
+	for _, d := range []float64{-1, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if err := h.set.Add(c, ID{"a"}, d); err == nil {
+			t.Errorf("delta %v must be rejected", d)
+		}
+	}
+}
+
+// failOnceMeter rejects the first instrument it is asked for.
+type failOnceMeter struct {
+	metric.Meter
+	failed bool
+}
+
+func (m *failOnceMeter) Float64ObservableGauge(name string, opts ...metric.Float64ObservableGaugeOption) (metric.Float64ObservableGauge, error) {
+	if !m.failed {
+		m.failed = true
+		return nil, errors.New("rejected")
+	}
+	return m.Meter.Float64ObservableGauge(name, opts...)
+}
+
+// A name the SDK rejected stays free, and a failed registration returns no
+// handle to misuse.
+func TestFailedRegistrationReleasesTheName(t *testing.T) {
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(sdkmetric.NewManualReader()))
+	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	set, err := NewSet(&failOnceMeter{Meter: mp.Meter("test")}, "name")
+	if err != nil {
+		t.Fatalf("NewSet: %v", err)
+	}
+	v, err := set.Value("g", "g")
+	if err == nil || v != nil {
+		t.Fatalf("rejected instrument: got handle %v, err %v; want nil, error", v, err)
+	}
+	if _, err := set.Value("g", "g"); err != nil {
+		t.Fatalf("retry after a rejected registration: %v", err)
+	}
+}
+
+// Every kind on one Set, so the callback is re-registered several times:
+// all series appear after Put and all vanish after Delete.
 func TestEveryKindOnOneSet(t *testing.T) {
 	h := newHarness(t, "name")
 	v, _ := h.set.Value("v", "v")
@@ -324,6 +494,7 @@ func TestEveryKindOnOneSet(t *testing.T) {
 	}
 }
 
+// Writers and a scrape loop together, for -race.
 func TestConcurrentWritersAndCollect(t *testing.T) {
 	h := newHarness(t, "name")
 	v, _ := h.set.Value("v", "v")
