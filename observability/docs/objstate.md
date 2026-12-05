@@ -39,14 +39,14 @@ Instruments are registered once, on the Set:
 | `Timestamp(name, desc)` | unix seconds, **absent until first set** — the lazy semantics freshness alerts rely on (a job that never succeeded has no last-success series to age) |
 | `Enum(name, desc, key, values...)` | **one-hot** over a closed set; every object emits every value — exactly one `1` once set, **all zeros before**, so "tracked but never ran" stays expressible |
 | `Condition(name, desc, reasonKey)` | `0`/`1` with the current reason as an attribute — exactly one reason series per object |
-| `Counter(name, desc)` | per-object monotonic counter (reconcile storms); **survives `Put`**, dies with the object |
+| `Counter(name, desc)` | per-object monotonic counter (reconcile storms); **survives `Put`**, dies with the object; carries the **identity attributes only**, so counting before the first `Put` does not change its labels |
 
 Object lifecycle:
 
 ```go
 // Replaces the object's whole state: anything not set inside fn is gone after,
 // so a stale enum value or condition reason CANNOT linger. Counters survive.
-set.Put(objstate.ID{"daily", "finops"},
+err := set.Put(objstate.ID{"daily", "finops"},
     []attribute.KeyValue{attribute.String("type", "ResourceCostCollection")},
     func(st *objstate.State) {
         st.Enum(status, "Failed")
@@ -55,42 +55,70 @@ set.Put(objstate.ID{"daily", "finops"},
         st.Value(renderedResources, 7)
     })
 
-set.Inc(reconciles, objstate.ID{"daily", "finops"}) // outside Put; may precede it
+err = set.Inc(reconciles, objstate.ID{"daily", "finops"}) // may precede Put, or run inside fn
 
-set.Delete(objstate.ID{"daily", "finops"}) // every series vanishes next scrape
+err = set.Delete(objstate.ID{"daily", "finops"}) // every series vanishes next scrape
 ```
 
 Names are validated with the module's `naming` rules (reserved prefixes
-rejected); duplicate names on one Set are rejected across instrument kinds.
-All methods are safe for concurrent use; the callback serves every instrument
-from one consistent snapshot.
+rejected); duplicate names on one Set are rejected across instrument kinds,
+including two names that would be one family on `/metrics` (a counter is
+served as `name_total`). The Set does not see names registered through
+`CustomMetrics` or directly on the Prometheus registry, so keep those
+distinct yourself.
+
+`Put` returns an error, and keeps the object's previous state, when fn uses
+a nil handle (check every registration error), sets an enum value outside
+its set, or when an extra attribute key repeats or shadows an identity,
+enum or condition reason key. A zero `time.Time` leaves a timestamp absent.
+An object that was only counted (`Inc` before any `Put`) emits no enum
+presence until its first `Put`.
+
+All Set methods are safe for concurrent use, including registration while a
+scrape runs, and fn may call back into the Set (fn runs without the Set's
+lock). The `*State` passed to fn is valid only while fn runs. The callback
+serves every instrument from one consistent snapshot. Register instruments
+before the first `Put`: each registration re-installs the callback, so a
+scrape that races it can miss one cycle.
 
 ## Worked example: a CostJob freshness pipeline
 
 ```go
-set, _ := objstate.NewSet(pub.Meter(), "costjob", "namespace")
-lastSuccess, _ := set.Timestamp(
+// At startup - a dropped error leaves a nil handle, which every later Put
+// rejects:
+set, err := objstate.NewSet(pub.Meter(), "costjob", "namespace")
+if err != nil {
+    return err
+}
+lastSuccess, err := set.Timestamp(
     "finops_costjob_last_successful_execution_timestamp_seconds",
     "Unix time of the last successful collection; absent until one succeeds.")
-status, _ := set.Enum(
+if err != nil {
+    return err
+}
+status, err := set.Enum(
     "finops_costjob_last_execution_status",
     "One-hot over the execution status enum; all-zero = never executed.",
     "status", "Success", "Failed", "Error", "Pending")
+if err != nil {
+    return err
+}
 
-// In Reconcile, after reading the CR status:
-set.Put(objstate.ID{cj.Name, cj.Namespace},
+// In Reconcile, after reading the CR status. A status outside the enum's
+// set (a new CRD value) makes Put fail rather than read as "never executed":
+err = set.Put(objstate.ID{cj.Name, cj.Namespace},
     []attribute.KeyValue{attribute.String("type", string(cj.Spec.Type))},
     func(st *objstate.State) {
         if t := cj.Status.LastSuccessfulExecutionTime; t != nil {
             st.Timestamp(lastSuccess, t.Time)
         }
         if s := cj.Status.LastExecutionStatus; s != "" {
-            st.Enum(status, s)
+            st.Enum(status, string(s))
         }
     })
 
 // In the NotFound branch:
-set.Delete(objstate.ID{req.Name, req.Namespace})
+err = set.Delete(objstate.ID{req.Name, req.Namespace})
 ```
 
 Alert on it with `time() - ..._timestamp_seconds > <threshold>` and
@@ -100,10 +128,13 @@ all-zero presence and the lazy timestamp make both expressions sound.
 ## Reconcile storms
 
 ```go
-reconciles, _ := set.Counter("template_operator_instance_reconciles_total",
+reconciles, err := set.Counter("template_operator_instance_reconciles_total",
     "Reconciles of this instance - topk(rate(...)) names the stormer.")
+if err != nil {
+    return err
+}
 // first statement after a successful Get, before any branch:
-set.Inc(reconciles, objstate.ID{obj.Name, obj.Namespace})
+_ = set.Inc(reconciles, objstate.ID{obj.Name, obj.Namespace})
 ```
 
 controller-runtime's totals are per controller; one hot object hides in the
