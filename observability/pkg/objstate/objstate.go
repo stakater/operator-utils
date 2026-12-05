@@ -38,30 +38,37 @@ type Set struct {
 	meter  metric.Meter
 	idKeys []string
 
-	mu           sync.RWMutex
+	// regMu serialises registration, which calls the meter. The meter takes
+	// the SDK pipeline lock, and a collection holds that lock while observe
+	// waits on mu, so the meter must never be called under mu. names and
+	// registration are guarded by regMu alone; the instrument slices are
+	// written under both and read under either.
+	regMu        sync.Mutex
 	names        map[string]struct{}
-	values       []*Value
-	timestamps   []*Timestamp
-	enums        []*Enum
-	conditions   []*Condition
-	counters     []*Counter
-	objects      map[string]*object
 	registration metric.Registration
+
+	mu         sync.RWMutex
+	values     []*Value
+	timestamps []*Timestamp
+	enums      []*Enum
+	conditions []*Condition
+	counters   []*Counter
+	objects    map[string]*object
 }
 
 // Value is a plain per-object gauge.
-type Value struct{ inst metric.Float64ObservableGauge }
+type Value struct{ inst metric.Float64Observable }
 
 // Timestamp is a per-object unix-seconds gauge, absent until first set - the
 // lazy-registration semantics freshness alerts rely on (a job that never
 // succeeded has no last-success series to age).
-type Timestamp struct{ inst metric.Float64ObservableGauge }
+type Timestamp struct{ inst metric.Float64Observable }
 
 // Enum is a one-hot gauge over a closed value set. Every object in the Set
 // emits every enum value - exactly one 1 once set, all zeros before - so
 // "tracked but never transitioned" stays expressible.
 type Enum struct {
-	inst   metric.Float64ObservableGauge
+	inst   metric.Float64Observable
 	key    string
 	values []string
 }
@@ -69,14 +76,14 @@ type Enum struct {
 // Condition is a 0/1 gauge carrying its current reason as an attribute -
 // exactly one reason series per object, absent until first set.
 type Condition struct {
-	inst metric.Float64ObservableGauge
+	inst metric.Float64Observable
 	key  string
 }
 
 // Counter is a per-object monotonic counter (reconcile storms). It survives
 // Put and is dropped only by Delete.
 type Counter struct {
-	inst metric.Float64ObservableCounter
+	inst metric.Float64Observable
 }
 
 type condVal struct {
@@ -127,8 +134,47 @@ func (s *Set) reserve(name string) error {
 	return nil
 }
 
+// register claims name, creates the instrument and installs it with add,
+// then re-registers the Set's callback. On failure it undoes everything with
+// remove and returns the error, so no handle escapes a failed registration.
+func (s *Set) register(name, description string, counter bool,
+	add func(metric.Float64Observable), remove func(),
+) error {
+	s.regMu.Lock()
+	defer s.regMu.Unlock()
+	if err := s.reserve(name); err != nil {
+		return err
+	}
+	var inst metric.Float64Observable
+	var err error
+	if counter {
+		inst, err = s.meter.Float64ObservableCounter(name, metric.WithDescription(description))
+	} else {
+		inst, err = s.meter.Float64ObservableGauge(name, metric.WithDescription(description))
+	}
+	if err != nil {
+		delete(s.names, name)
+		return err
+	}
+	s.mu.Lock()
+	add(inst)
+	s.mu.Unlock()
+	if err := s.reregister(); err != nil {
+		s.mu.Lock()
+		remove()
+		s.mu.Unlock()
+		delete(s.names, name)
+		_ = s.reregister() // restore the callback for the instruments that remain
+		return err
+	}
+	return nil
+}
+
 // reregister (re)installs the single callback that serves every instrument of
 // the Set, so all series of an object come from one consistent snapshot.
+// Called under regMu only. The old callback is removed before the new one is
+// installed - never both at once, which would double observable counters - so
+// a collection racing a registration may see no series for that one cycle.
 func (s *Set) reregister() error {
 	if s.registration != nil {
 		if err := s.registration.Unregister(); err != nil {
@@ -153,6 +199,9 @@ func (s *Set) reregister() error {
 	for _, i := range s.counters {
 		obs = append(obs, i.inst)
 	}
+	if len(obs) == 0 {
+		return nil
+	}
 	reg, err := s.meter.RegisterCallback(s.observe, obs...)
 	if err != nil {
 		return err
@@ -163,127 +212,115 @@ func (s *Set) reregister() error {
 
 // Value registers a plain per-object gauge.
 func (s *Set) Value(name, description string) (*Value, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.reserve(name); err != nil {
+	v := &Value{}
+	if err := s.register(name, description, false,
+		func(i metric.Float64Observable) { v.inst = i; s.values = append(s.values, v) },
+		func() { s.values = s.values[:len(s.values)-1] }); err != nil {
 		return nil, err
 	}
-	inst, err := s.meter.Float64ObservableGauge(name, metric.WithDescription(description))
-	if err != nil {
-		return nil, err
-	}
-	v := &Value{inst: inst}
-	s.values = append(s.values, v)
-	return v, s.reregister()
+	return v, nil
 }
 
 // Timestamp registers a per-object unix-seconds gauge, absent until set.
 func (s *Set) Timestamp(name, description string) (*Timestamp, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.reserve(name); err != nil {
+	t := &Timestamp{}
+	if err := s.register(name, description, false,
+		func(i metric.Float64Observable) { t.inst = i; s.timestamps = append(s.timestamps, t) },
+		func() { s.timestamps = s.timestamps[:len(s.timestamps)-1] }); err != nil {
 		return nil, err
 	}
-	inst, err := s.meter.Float64ObservableGauge(name, metric.WithDescription(description))
-	if err != nil {
-		return nil, err
-	}
-	t := &Timestamp{inst: inst}
-	s.timestamps = append(s.timestamps, t)
-	return t, s.reregister()
+	return t, nil
 }
 
 // Enum registers a one-hot gauge over the closed value set, keyed by the given
 // attribute. Every object emits every value: one 1 once set, all zeros before.
 func (s *Set) Enum(name, description, key string, values ...string) (*Enum, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := naming.ValidateAttributeKey(key); err != nil {
 		return nil, fmt.Errorf("objstate: enum key %q: %w", key, err)
 	}
 	if len(values) == 0 {
 		return nil, fmt.Errorf("objstate: enum %q needs at least one value", name)
 	}
-	if err := s.reserve(name); err != nil {
+	e := &Enum{key: key, values: append([]string(nil), values...)}
+	if err := s.register(name, description, false,
+		func(i metric.Float64Observable) { e.inst = i; s.enums = append(s.enums, e) },
+		func() { s.enums = s.enums[:len(s.enums)-1] }); err != nil {
 		return nil, err
 	}
-	inst, err := s.meter.Float64ObservableGauge(name, metric.WithDescription(description))
-	if err != nil {
-		return nil, err
-	}
-	e := &Enum{inst: inst, key: key, values: append([]string(nil), values...)}
-	s.enums = append(s.enums, e)
-	return e, s.reregister()
+	return e, nil
 }
 
 // Condition registers a 0/1 gauge carrying its current reason under the given
 // attribute key - one reason series per object, absent until set.
 func (s *Set) Condition(name, description, reasonKey string) (*Condition, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := naming.ValidateAttributeKey(reasonKey); err != nil {
 		return nil, fmt.Errorf("objstate: condition reason key %q: %w", reasonKey, err)
 	}
-	if err := s.reserve(name); err != nil {
+	c := &Condition{key: reasonKey}
+	if err := s.register(name, description, false,
+		func(i metric.Float64Observable) { c.inst = i; s.conditions = append(s.conditions, c) },
+		func() { s.conditions = s.conditions[:len(s.conditions)-1] }); err != nil {
 		return nil, err
 	}
-	inst, err := s.meter.Float64ObservableGauge(name, metric.WithDescription(description))
-	if err != nil {
-		return nil, err
-	}
-	c := &Condition{inst: inst, key: reasonKey}
-	s.conditions = append(s.conditions, c)
-	return c, s.reregister()
+	return c, nil
 }
 
 // Counter registers a per-object monotonic counter. It survives Put and is
 // dropped only when the object is.
 func (s *Set) Counter(name, description string) (*Counter, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.reserve(name); err != nil {
+	c := &Counter{}
+	if err := s.register(name, description, true,
+		func(i metric.Float64Observable) { c.inst = i; s.counters = append(s.counters, c) },
+		func() { s.counters = s.counters[:len(s.counters)-1] }); err != nil {
 		return nil, err
 	}
-	inst, err := s.meter.Float64ObservableCounter(name, metric.WithDescription(description))
-	if err != nil {
-		return nil, err
-	}
-	c := &Counter{inst: inst}
-	s.counters = append(s.counters, c)
-	return c, s.reregister()
+	return c, nil
 }
 
-// State is the write surface inside Put.
+// State is the write surface inside Put. It is valid only while fn runs;
+// writes through a State kept after Put returns are ignored.
 type State struct{ o *object }
 
 // Value sets a plain gauge for the object.
-func (st *State) Value(v *Value, val float64) { st.o.values[v] = val }
+func (st *State) Value(v *Value, val float64) {
+	if st.o != nil {
+		st.o.values[v] = val
+	}
+}
 
 // Timestamp sets a timestamp gauge for the object.
 func (st *State) Timestamp(t *Timestamp, at time.Time) {
-	st.o.timestamps[t] = float64(at.Unix())
+	if st.o != nil {
+		st.o.timestamps[t] = float64(at.Unix())
+	}
 }
 
 // Enum sets the object's current enum value. An unknown value is recorded
 // verbatim and simply matches no one-hot series - the closed set stays closed.
-func (st *State) Enum(e *Enum, value string) { st.o.enums[e] = value }
+func (st *State) Enum(e *Enum, value string) {
+	if st.o != nil {
+		st.o.enums[e] = value
+	}
+}
 
 // Condition sets the object's condition status and current reason.
 func (st *State) Condition(c *Condition, ok bool, reason string) {
-	st.o.conditions[c] = condVal{ok: ok, reason: reason}
+	if st.o != nil {
+		st.o.conditions[c] = condVal{ok: ok, reason: reason}
+	}
 }
 
 // Put replaces the object's state: everything not set inside fn is gone after
 // (stale enum values or condition reasons cannot linger), except counters,
 // which survive. extraAttrs are constant per-object attributes applied to
 // every series of the object (a CostJob's type, a supervisor's kind).
+//
+// fn runs without the Set's lock held, so it may call back into the Set.
 func (s *Set) Put(id ID, extraAttrs []attribute.KeyValue, fn func(*State)) error {
 	key, err := s.keyFor(id)
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	fresh := &object{
 		id:         append(ID(nil), id...),
 		extraAttrs: append([]attribute.KeyValue(nil), extraAttrs...),
@@ -293,11 +330,15 @@ func (s *Set) Put(id ID, extraAttrs []attribute.KeyValue, fn func(*State)) error
 		conditions: map[*Condition]condVal{},
 		counters:   map[*Counter]float64{},
 	}
+	if fn != nil {
+		st := &State{o: fresh}
+		fn(st)
+		st.o = nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if prev, ok := s.objects[key]; ok {
 		fresh.counters = prev.counters
-	}
-	if fn != nil {
-		fn(&State{o: fresh})
 	}
 	s.objects[key] = fresh
 	return nil

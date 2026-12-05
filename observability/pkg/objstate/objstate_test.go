@@ -2,6 +2,8 @@ package objstate
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -222,4 +224,139 @@ func TestValidation(t *testing.T) {
 	if _, err := NewSet(nil, "x"); err == nil {
 		t.Fatal("nil meter must be rejected")
 	}
+}
+
+func within(t *testing.T, d time.Duration, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { defer close(done); fn() }()
+	select {
+	case <-done:
+	case <-time.After(d):
+		t.Fatalf("did not finish within %v: deadlock", d)
+	}
+}
+
+func TestRegisterWhileCollectingDoesNotDeadlock(t *testing.T) {
+	h := newHarness(t, "name")
+	if err := h.set.Put(ID{"a"}, nil, nil); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	stop := make(chan struct{})
+	collecting := make(chan struct{})
+	go func() {
+		defer close(collecting)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			var rm metricdata.ResourceMetrics
+			_ = h.reader.Collect(context.Background(), &rm)
+		}
+	}()
+	within(t, 10*time.Second, func() {
+		for i := range 200 {
+			if _, err := h.set.Value(fmt.Sprintf("gauge_%d", i), "g"); err != nil {
+				t.Errorf("Value: %v", err)
+				return
+			}
+		}
+	})
+	close(stop)
+	<-collecting
+}
+
+func TestSetCallInsidePutDoesNotDeadlock(t *testing.T) {
+	h := newHarness(t, "name")
+	reconciles, err := h.set.Counter("reconciles", "r")
+	if err != nil {
+		t.Fatalf("Counter: %v", err)
+	}
+	within(t, 5*time.Second, func() {
+		if err := h.set.Put(ID{"a"}, nil, func(*State) {
+			_ = h.set.Inc(reconciles, ID{"a"})
+		}); err != nil {
+			t.Errorf("Put: %v", err)
+		}
+	})
+	if got := h.collect(t, "reconciles"); got[enc(attribute.String("name", "a"))] != 1 {
+		t.Fatalf("Inc inside Put lost: %v", got)
+	}
+}
+
+func TestEveryKindOnOneSet(t *testing.T) {
+	h := newHarness(t, "name")
+	v, _ := h.set.Value("v", "v")
+	ts, _ := h.set.Timestamp("ts", "t")
+	e, _ := h.set.Enum("e", "e", "status", "A", "B")
+	c, _ := h.set.Condition("cond", "c", "reason")
+	n, err := h.set.Counter("n", "n")
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	id := ID{"a"}
+	if err := h.set.Put(id, nil, func(st *State) {
+		st.Value(v, 1)
+		st.Timestamp(ts, time.Unix(2, 0))
+		st.Enum(e, "B")
+		st.Condition(c, true, "Ok")
+	}); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if err := h.set.Inc(n, id); err != nil {
+		t.Fatalf("Inc: %v", err)
+	}
+	want := map[string]int{"v": 1, "ts": 1, "e": 2, "cond": 1, "n": 1}
+	for name, count := range want {
+		if got := h.collect(t, name); len(got) != count {
+			t.Errorf("%s after Put: %d series, want %d (%v)", name, len(got), count, got)
+		}
+	}
+	if err := h.set.Delete(id); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	for name := range want {
+		if got := h.collect(t, name); len(got) != 0 {
+			t.Errorf("%s survived Delete: %v", name, got)
+		}
+	}
+}
+
+func TestConcurrentWritersAndCollect(t *testing.T) {
+	h := newHarness(t, "name")
+	v, _ := h.set.Value("v", "v")
+	e, _ := h.set.Enum("e", "e", "status", "A", "B")
+	n, err := h.set.Counter("n", "n")
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 200 {
+				id := ID{fmt.Sprintf("o%d", (w*200+i)%50)}
+				_ = h.set.Put(id, nil, func(st *State) { st.Value(v, float64(i)); st.Enum(e, "A") })
+				_ = h.set.Inc(n, id)
+				if i%7 == 0 {
+					_ = h.set.Delete(id)
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			var rm metricdata.ResourceMetrics
+			if err := h.reader.Collect(context.Background(), &rm); err != nil {
+				t.Errorf("collect: %v", err)
+				return
+			}
+		}
+	}()
+	within(t, 30*time.Second, wg.Wait)
 }
