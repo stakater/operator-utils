@@ -351,6 +351,33 @@ func TestAttributeKeysCannotCollide(t *testing.T) {
 // A counter counted before the first Put keeps its labels across that Put
 // (or increase() loses counts), and an object only ever counted emits no
 // all-zero enum presence (or the "never executed" alert fires for it).
+func TestCountingBeforePutKeepsLabelsAndAddsNoPresence(t *testing.T) {
+	h := newHarness(t, "instance")
+	reconciles, err := h.set.Counter("reconciles", "r")
+	if err != nil {
+		t.Fatalf("Counter: %v", err)
+	}
+	if _, err := h.set.Enum("status", "e", "status", "A", "B"); err != nil {
+		t.Fatalf("Enum: %v", err)
+	}
+	if err := h.set.Inc(reconciles, ID{"ti"}); err != nil {
+		t.Fatalf("Inc: %v", err)
+	}
+	if got := h.collect(t, "status"); len(got) != 0 {
+		t.Fatalf("counted-only object must emit no enum presence, got %v", got)
+	}
+	idOnly := enc(attribute.String("instance", "ti"))
+	if got := h.collect(t, "reconciles"); len(got) != 1 || got[idOnly] != 1 {
+		t.Fatalf("counter before Put = %v, want 1 at %s", got, idOnly)
+	}
+	if err := h.set.Put(ID{"ti"}, []attribute.KeyValue{attribute.String("template", "t")}, nil); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if got := h.collect(t, "reconciles"); len(got) != 1 || got[idOnly] != 1 {
+		t.Fatalf("counter labels changed at first Put: %v, want 1 at %s", got, idOnly)
+	}
+}
+
 // A counter is served as name_total on /metrics; a second metric claiming
 // that name breaks every scrape, so registration rejects it.
 func TestPrometheusNameCollisionsAreRejected(t *testing.T) {

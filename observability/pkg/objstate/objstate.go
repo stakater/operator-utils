@@ -95,9 +95,14 @@ type condVal struct {
 	reason string
 }
 
+// object's attribute sets are built once, when it is written, not on every
+// collection: the identity set (counters carry only identity, so their labels
+// do not change at the first Put) and the full set with the extra attributes.
 type object struct {
-	id         ID
-	extraAttrs []attribute.KeyValue
+	idAttrs    attribute.Set
+	attrs      attribute.Set
+	kvs        []attribute.KeyValue // attrs as a slice, the base of enum and reason series
+	put        bool                 // written by Put, not only counted by Add
 	values     map[*Value]float64
 	timestamps map[*Timestamp]float64
 	enums      map[*Enum]string
@@ -411,15 +416,8 @@ func (s *Set) Put(id ID, extraAttrs []attribute.KeyValue, fn func(*State)) error
 			return fmt.Errorf("objstate: extra attribute key %q given twice", k)
 		}
 	}
-	fresh := &object{
-		id:         append(ID(nil), id...),
-		extraAttrs: append([]attribute.KeyValue(nil), extraAttrs...),
-		values:     map[*Value]float64{},
-		timestamps: map[*Timestamp]float64{},
-		enums:      map[*Enum]string{},
-		conditions: map[*Condition]condVal{},
-		counters:   map[*Counter]float64{},
-	}
+	fresh := s.newObject(id, extraAttrs)
+	fresh.put = true
 	if fn != nil {
 		st := &State{o: fresh}
 		fn(st)
@@ -449,9 +447,10 @@ func (s *Set) Put(id ID, extraAttrs []attribute.KeyValue, fn func(*State)) error
 	return nil
 }
 
-// Add increments the object's counter, creating the object (with identity
-// attributes only) if it is not tracked yet - a deletion-path reconcile may
-// count before any Put.
+// Add increments the object's counter, creating the object if it is not
+// tracked yet - a deletion-path reconcile may count before any Put. Counters
+// carry the identity attributes only, so a later Put does not change their
+// labels, and an object that was only counted emits no enum presence.
 func (s *Set) Add(c *Counter, id ID, delta float64) error {
 	if c == nil {
 		return fmt.Errorf("objstate: nil Counter handle (was its registration error dropped?)")
@@ -467,14 +466,7 @@ func (s *Set) Add(c *Counter, id ID, delta float64) error {
 	defer s.mu.Unlock()
 	o, ok := s.objects[key]
 	if !ok {
-		o = &object{
-			id:         append(ID(nil), id...),
-			values:     map[*Value]float64{},
-			timestamps: map[*Timestamp]float64{},
-			enums:      map[*Enum]string{},
-			conditions: map[*Condition]condVal{},
-			counters:   map[*Counter]float64{},
-		}
+		o = s.newObject(id, nil)
 		s.objects[key] = o
 	}
 	o.counters[c] += delta
@@ -509,12 +501,29 @@ func (s *Set) keyFor(id ID) (string, error) {
 	return key, nil
 }
 
-func (s *Set) baseAttrs(o *object) []attribute.KeyValue {
-	attrs := make([]attribute.KeyValue, 0, len(s.idKeys)+len(o.extraAttrs))
+func (s *Set) newObject(id ID, extraAttrs []attribute.KeyValue) *object {
+	kvs := make([]attribute.KeyValue, 0, len(id)+len(extraAttrs))
 	for i, k := range s.idKeys {
-		attrs = append(attrs, attribute.String(k, o.id[i]))
+		kvs = append(kvs, attribute.String(k, id[i]))
 	}
-	return append(attrs, o.extraAttrs...)
+	idAttrs := attribute.NewSet(kvs...)
+	attrs := attribute.NewSet(append(kvs, extraAttrs...)...)
+	return &object{
+		idAttrs:    idAttrs,
+		attrs:      attrs,
+		kvs:        attrs.ToSlice(),
+		values:     map[*Value]float64{},
+		timestamps: map[*Timestamp]float64{},
+		enums:      map[*Enum]string{},
+		conditions: map[*Condition]condVal{},
+		counters:   map[*Counter]float64{},
+	}
+}
+
+// withKV is the object's attributes plus one more; the full slice expression
+// makes append copy, so o.kvs is never written.
+func (o *object) withKV(kv attribute.KeyValue) metric.MeasurementOption {
+	return metric.WithAttributes(append(o.kvs[:len(o.kvs):len(o.kvs)], kv)...)
 }
 
 // observe serves every instrument from one consistent snapshot of the Set.
@@ -522,22 +531,23 @@ func (s *Set) observe(_ context.Context, obs metric.Observer) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, o := range s.objects {
-		base := s.baseAttrs(o)
+		all := metric.WithAttributeSet(o.attrs)
 		for inst, v := range o.values {
-			obs.ObserveFloat64(inst.inst, v, metric.WithAttributes(base...))
+			obs.ObserveFloat64(inst.inst, v, all)
 		}
 		for inst, v := range o.timestamps {
-			obs.ObserveFloat64(inst.inst, v, metric.WithAttributes(base...))
+			obs.ObserveFloat64(inst.inst, v, all)
 		}
-		for _, e := range s.enums {
-			current := o.enums[e] // "" when never set: all zeros, the presence signal
-			for _, val := range e.values {
-				f := 0.0
-				if current == val {
-					f = 1.0
+		if o.put {
+			for _, e := range s.enums {
+				current := o.enums[e] // "" when never set: all zeros, the presence signal
+				for _, val := range e.values {
+					f := 0.0
+					if current == val {
+						f = 1.0
+					}
+					obs.ObserveFloat64(e.inst, f, o.withKV(attribute.String(e.key, val)))
 				}
-				attrs := append(append([]attribute.KeyValue(nil), base...), attribute.String(e.key, val))
-				obs.ObserveFloat64(e.inst, f, metric.WithAttributes(attrs...))
 			}
 		}
 		for inst, cv := range o.conditions {
@@ -545,11 +555,11 @@ func (s *Set) observe(_ context.Context, obs metric.Observer) error {
 			if cv.ok {
 				f = 1.0
 			}
-			attrs := append(append([]attribute.KeyValue(nil), base...), attribute.String(inst.key, cv.reason))
-			obs.ObserveFloat64(inst.inst, f, metric.WithAttributes(attrs...))
+			obs.ObserveFloat64(inst.inst, f, o.withKV(attribute.String(inst.key, cv.reason)))
 		}
+		ids := metric.WithAttributeSet(o.idAttrs)
 		for inst, v := range o.counters {
-			obs.ObserveFloat64(inst.inst, v, metric.WithAttributes(base...))
+			obs.ObserveFloat64(inst.inst, v, ids)
 		}
 	}
 	return nil
