@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2344,16 +2345,13 @@ func TestGetIndexer_ErrorsAfterParentCancel(t *testing.T) {
 	}
 }
 
-// noWatchListClient makes the reflector list instead of using watch list, which
-// a scripted watch cannot serve.
-type noWatchListClient struct{}
-
-func (noWatchListClient) IsWatchListSemanticsUnSupported() bool { return true }
-
-// scriptedListWatch lists and watches under test control.
+// scriptedListWatch lists and watches under test control. Its informers list and watch through the
+// client the registry hands them, so the registry's list tracking sees every call.
 type scriptedListWatch struct {
 	mu          sync.Mutex
+	streaming   bool // the client supports streamed lists, the reflector uses them
 	listErr     error
+	watchErr    error
 	listRV      string
 	lists       int // successful lists
 	failedLists int
@@ -2364,6 +2362,12 @@ func (s *scriptedListWatch) setList(err error, rv string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.listErr, s.listRV = err, rv
+}
+
+func (s *scriptedListWatch) setWatchErr(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.watchErr = err
 }
 
 func (s *scriptedListWatch) counts() (lists, failedLists int) {
@@ -2381,36 +2385,68 @@ func (s *scriptedListWatch) lastWatch() *watch.FakeWatcher {
 	return s.watches[len(s.watches)-1]
 }
 
-func (s *scriptedListWatch) informerFunc(dynamic.Interface, WatchKey, time.Duration) (cache.SharedIndexInformer, error) {
+func (s *scriptedListWatch) informerFunc(cli dynamic.Interface, key WatchKey, _ time.Duration) (cache.SharedIndexInformer, error) {
+	resource := cli.Resource(key.GVR).Namespace(key.Namespace)
 	lw := &cache.ListWatch{
-		ListWithContextFunc: func(context.Context, metav1.ListOptions) (runtime.Object, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			if s.listErr != nil {
-				s.failedLists++
-				return nil, s.listErr
-			}
-			s.lists++
-			list := &unstructured.UnstructuredList{Object: map[string]any{"apiVersion": "v1", "kind": "ConfigMapList"}}
-			list.SetResourceVersion(s.listRV)
-			return list, nil
+		ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
+			return resource.List(ctx, options)
 		},
-		WatchFuncWithContext: func(context.Context, metav1.ListOptions) (watch.Interface, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			w := watch.NewFake()
-			s.watches = append(s.watches, w)
-			return w, nil
+		WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
+			return resource.Watch(ctx, options)
 		},
 	}
-	return cache.NewSharedIndexInformer(cache.ToListWatcherWithWatchListSemantics(lw, noWatchListClient{}),
+	return cache.NewSharedIndexInformer(cache.ToListWatcherWithWatchListSemantics(lw, cli),
 		&unstructured.Unstructured{}, 0, cache.Indexers{}), nil
 }
 
-// startScripted registers one watch on a registry whose informers come from newInformer.
-func startScripted(t *testing.T, newInformer InformerFunc) (*WatchRegistration, context.Context) {
+// scriptedClient serves the script as a dynamic client. Only Resource, Namespace, List and Watch are called.
+type scriptedClient struct {
+	dynamic.Interface
+	s *scriptedListWatch
+}
+
+func (c scriptedClient) Resource(schema.GroupVersionResource) dynamic.NamespaceableResourceInterface {
+	return scriptedResource{s: c.s}
+}
+
+// IsWatchListSemanticsUnSupported makes the reflector list unless the script streams, a plain list is easier to script.
+func (c scriptedClient) IsWatchListSemanticsUnSupported() bool { return !c.s.streaming }
+
+type scriptedResource struct {
+	dynamic.NamespaceableResourceInterface
+	s *scriptedListWatch
+}
+
+func (r scriptedResource) Namespace(string) dynamic.ResourceInterface { return r }
+
+func (r scriptedResource) List(context.Context, metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+	if r.s.listErr != nil {
+		r.s.failedLists++
+		return nil, r.s.listErr
+	}
+	r.s.lists++
+	list := &unstructured.UnstructuredList{Object: map[string]any{"apiVersion": "v1", "kind": "ConfigMapList"}}
+	list.SetResourceVersion(r.s.listRV)
+	return list, nil
+}
+
+func (r scriptedResource) Watch(context.Context, metav1.ListOptions) (watch.Interface, error) {
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+	if r.s.watchErr != nil {
+		return nil, r.s.watchErr
+	}
+	w := watch.NewFake()
+	r.s.watches = append(r.s.watches, w)
+	return w, nil
+}
+
+// startScripted registers one watch on a registry serving s, with informers from newInformer.
+func startScripted(t *testing.T, s *scriptedListWatch, newInformer InformerFunc) (*WatchRegistration, context.Context) {
 	t.Helper()
-	registry := NewWatchRegistry(newFakeDynamicClient(), 0, WithInformerFunc(newInformer))
+	registry := NewWatchRegistry(scriptedClient{s: s}, 0, WithInformerFunc(newInformer))
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	regs, err := registry.EnsureWatchSet(ctx, "consumer-1", []WatchRequest{{Key: WatchKey{GVR: configmapsGVR, Namespace: "default"}}})
@@ -2440,7 +2476,7 @@ var errForbidden = apierrors.NewForbidden(configmapsGVR.GroupResource(), "", err
 
 func TestIsWatchHealthy_ListErrorAfterSyncUntilNextList(t *testing.T) {
 	s := &scriptedListWatch{listRV: "1"}
-	reg, _ := startScripted(t, s.informerFunc)
+	reg, _ := startScripted(t, s, s.informerFunc)
 	waitUntil(t, "synced", reg.HasSynced)
 	waitUntil(t, "watch open", func() bool { return s.lastWatch() != nil })
 	if !reg.IsWatchHealthy() {
@@ -2460,7 +2496,7 @@ func TestIsWatchHealthy_ListErrorAfterSyncUntilNextList(t *testing.T) {
 
 func TestIsWatchHealthy_ErrorBeforeFirstSync(t *testing.T) {
 	s := &scriptedListWatch{listErr: errForbidden}
-	reg, _ := startScripted(t, s.informerFunc)
+	reg, _ := startScripted(t, s, s.informerFunc)
 	waitUntil(t, "unhealthy", func() bool { return !reg.IsWatchHealthy() })
 	if reg.HasSynced() {
 		t.Fatal("expected not synced while every list fails")
@@ -2473,36 +2509,125 @@ func TestIsWatchHealthy_ErrorBeforeFirstSync(t *testing.T) {
 	}
 }
 
-func TestIsWatchHealthy_SameRVRelistWaitsForNewerRV(t *testing.T) {
+// A quiet resource relists at the error's resource version, nothing else would move it.
+func TestIsWatchHealthy_SameRVRelistClearsError(t *testing.T) {
 	s := &scriptedListWatch{listRV: "1"}
-	reg, _ := startScripted(t, s.informerFunc)
+	reg, _ := startScripted(t, s, s.informerFunc)
 	waitUntil(t, "synced", reg.HasSynced)
 	waitUntil(t, "watch open", func() bool { return s.lastWatch() != nil })
-	first := s.lastWatch()
 
 	s.setList(errForbidden, "1")
-	expireWatch(first)
+	expireWatch(s.lastWatch())
 	waitUntil(t, "unhealthy", func() bool { return !reg.IsWatchHealthy() })
 
 	s.setList(nil, "1")
-	waitUntil(t, "relisted and watching", func() bool {
-		lists, _ := s.counts()
-		return lists >= 2 && s.lastWatch() != first
-	})
-	if reg.IsWatchHealthy() {
-		t.Fatal("a relist at the error's resource version must not clear it")
+	waitUntil(t, "healthy after a relist at the same resource version", reg.IsWatchHealthy)
+}
+
+// A streamed relist clears on its initial-events-end bookmark at the error's resource version.
+func TestIsWatchHealthy_StreamedRelistClearsError(t *testing.T) {
+	s := &scriptedListWatch{listRV: "1", streaming: true}
+	reg, _ := startScripted(t, s, s.informerFunc)
+	waitUntil(t, "watch open", func() bool { return s.lastWatch() != nil })
+	s.lastWatch().Action(watch.Bookmark, initialEventsEnd("1"))
+	waitUntil(t, "synced", reg.HasSynced)
+	if lists, _ := s.counts(); lists != 0 {
+		t.Fatalf("expected a streamed list, got %d plain lists", lists)
 	}
 
+	// The streamed list and its fallback plain list both fail.
+	s.setList(errForbidden, "1")
+	s.setWatchErr(errForbidden)
+	first := s.lastWatch()
+	expireWatch(first)
+	waitUntil(t, "unhealthy", func() bool { return !reg.IsWatchHealthy() })
+
+	s.setWatchErr(nil)
+	waitUntil(t, "streamed relist open", func() bool { return s.lastWatch() != first })
+	plain := &unstructured.Unstructured{}
+	plain.SetResourceVersion("1")
+	s.lastWatch().Action(watch.Bookmark, plain)
+	s.lastWatch().Action(watch.Bookmark, plain) // returns once the first one was handed on
+	if reg.IsWatchHealthy() {
+		t.Fatal("a plain bookmark at the error's resource version must not clear it")
+	}
+
+	s.lastWatch().Action(watch.Bookmark, initialEventsEnd("1"))
+	waitUntil(t, "healthy after the initial-events-end bookmark", reg.IsWatchHealthy)
+}
+
+func initialEventsEnd(rv string) *unstructured.Unstructured {
 	bookmark := &unstructured.Unstructured{}
-	bookmark.SetResourceVersion("2")
-	s.lastWatch().Action(watch.Bookmark, bookmark)
-	waitUntil(t, "healthy after a newer bookmark", reg.IsWatchHealthy)
+	bookmark.SetResourceVersion(rv)
+	bookmark.SetAnnotations(map[string]string{metav1.InitialEventsAnnotationKey: "true"})
+	return bookmark
+}
+
+func TestTrackList(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		rv, cont string
+		err      error
+		cleared  bool
+	}{
+		{name: "last page at the error's version", rv: "1", cleared: true},
+		{name: "not the last page", rv: "1", cont: "next"},
+		{name: "newer version, left to the version check after the store replace", rv: "2"},
+		{name: "empty version", rv: ""},
+		{name: "failed", rv: "1", err: errForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			errorRV := &atomic.Pointer[string]{}
+			rv := "1"
+			errorRV.Store(&rv)
+			list := &unstructured.UnstructuredList{Object: map[string]any{}}
+			list.SetResourceVersion(tc.rv)
+			list.SetContinue(tc.cont)
+			if tc.err != nil {
+				list = nil
+			}
+			if _, err := trackList(errorRV, list, tc.err); err != tc.err {
+				t.Fatalf("expected error %v, got %v", tc.err, err)
+			}
+			if got := errorRV.Load() == nil; got != tc.cleared {
+				t.Errorf("expected cleared %v, got %v", tc.cleared, got)
+			}
+		})
+	}
+}
+
+func TestTrackWatch_PlainOrFailedReturnedAsIs(t *testing.T) {
+	errorRV := &atomic.Pointer[string]{}
+	sendInitialEvents := true
+	streamed := metav1.ListOptions{SendInitialEvents: &sendInitialEvents}
+
+	if w, err := trackWatch(errorRV, streamed, nil, errForbidden); w != nil || err != errForbidden {
+		t.Errorf("expected (nil, forbidden) for a failed streamed watch, got (%v, %v)", w, err)
+	}
+	fake := watch.NewFake()
+	if w, _ := trackWatch(errorRV, metav1.ListOptions{}, fake, nil); w != fake {
+		t.Error("expected a plain watch returned as is")
+	}
+	w, _ := trackWatch(errorRV, streamed, fake, nil)
+	defer w.Stop()
+	if w == fake {
+		t.Error("expected a streamed watch wrapped")
+	}
+}
+
+func TestListTrackingClient_ForwardsWatchListSupport(t *testing.T) {
+	if !(listTrackingClient{Interface: newFakeDynamicClient()}).IsWatchListSemanticsUnSupported() {
+		t.Error("expected the fake client's opt out forwarded")
+	}
+	if (listTrackingClient{Interface: scriptedClient{s: &scriptedListWatch{streaming: true}}}).IsWatchListSemanticsUnSupported() {
+		t.Error("expected a client that supports streamed lists to stay supported")
+	}
 }
 
 // client-go's default handler does not log an expired list as an error, the reflector already retried from the latest version.
 func TestIsWatchHealthy_ExpiredListStaysHealthy(t *testing.T) {
 	s := &scriptedListWatch{listRV: "1"}
-	reg, _ := startScripted(t, s.informerFunc)
+	reg, _ := startScripted(t, s, s.informerFunc)
 	waitUntil(t, "synced", reg.HasSynced)
 	waitUntil(t, "watch open", func() bool { return s.lastWatch() != nil })
 
@@ -2597,7 +2722,7 @@ func (c *capturesWatchErrorHandler) SetWatchErrorHandlerWithContext(handler cach
 func TestIsWatchHealthy_NilReflectorFromForkedInformer(t *testing.T) {
 	s := &scriptedListWatch{listRV: "1"}
 	var captured *capturesWatchErrorHandler
-	reg, ctx := startScripted(t, func(cli dynamic.Interface, key WatchKey, resync time.Duration) (cache.SharedIndexInformer, error) {
+	reg, ctx := startScripted(t, s, func(cli dynamic.Interface, key WatchKey, resync time.Duration) (cache.SharedIndexInformer, error) {
 		informer, _ := s.informerFunc(cli, key, resync)
 		captured = &capturesWatchErrorHandler{SharedIndexInformer: informer}
 		return captured, nil
