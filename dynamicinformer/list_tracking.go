@@ -14,18 +14,16 @@ import (
 	"k8s.io/client-go/util/watchlist"
 )
 
-// listTrackingClient is the client an InformerFunc gets. It clears errorRV when a list, or a
-// streamed list, completes at the resource version stored at the last error: nothing changed
-// since, so the cache is already current. A relist at the same version moves nothing else, so
-// without this a quiet resource stayed unhealthy until an unrelated write. A newer version is
-// left to IsWatchHealthy's version check, which passes only once the reflector replaced the store.
+// listTrackingClient is the client an InformerFunc gets. Its lists and streamed lists clear errorRV,
+// see IsWatchHealthy for when.
 type listTrackingClient struct {
 	dynamic.Interface
 	errorRV *atomic.Pointer[string]
 }
 
 func (c listTrackingClient) Resource(gvr schema.GroupVersionResource) dynamic.NamespaceableResourceInterface {
-	return trackedResource{c.Interface.Resource(gvr), c.errorRV}
+	namespaceable := c.Interface.Resource(gvr)
+	return trackedResource{ResourceInterface: namespaceable, namespaceable: namespaceable, errorRV: c.errorRV}
 }
 
 // IsWatchListSemanticsUnSupported forwards the wrapped client's answer, which
@@ -34,36 +32,23 @@ func (c listTrackingClient) IsWatchListSemanticsUnSupported() bool {
 	return watchlist.DoesClientNotSupportWatchListSemantics(c.Interface)
 }
 
+// trackedResource tracks a cluster wide resource and, through Namespace, a namespaced one.
 type trackedResource struct {
-	dynamic.NamespaceableResourceInterface
-	errorRV *atomic.Pointer[string]
+	dynamic.ResourceInterface
+	namespaceable dynamic.NamespaceableResourceInterface // nil once namespaced
+	errorRV       *atomic.Pointer[string]
 }
 
 func (r trackedResource) Namespace(namespace string) dynamic.ResourceInterface {
-	return trackedNamespacedResource{r.NamespaceableResourceInterface.Namespace(namespace), r.errorRV}
+	return trackedResource{ResourceInterface: r.namespaceable.Namespace(namespace), errorRV: r.errorRV}
 }
 
 func (r trackedResource) List(ctx context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
-	list, err := r.NamespaceableResourceInterface.List(ctx, opts)
-	return trackList(r.errorRV, list, err)
-}
-
-func (r trackedResource) Watch(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
-	w, err := r.NamespaceableResourceInterface.Watch(ctx, opts)
-	return trackWatch(r.errorRV, opts, w, err)
-}
-
-type trackedNamespacedResource struct {
-	dynamic.ResourceInterface
-	errorRV *atomic.Pointer[string]
-}
-
-func (r trackedNamespacedResource) List(ctx context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
 	list, err := r.ResourceInterface.List(ctx, opts)
 	return trackList(r.errorRV, list, err)
 }
 
-func (r trackedNamespacedResource) Watch(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+func (r trackedResource) Watch(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
 	w, err := r.ResourceInterface.Watch(ctx, opts)
 	return trackWatch(r.errorRV, opts, w, err)
 }

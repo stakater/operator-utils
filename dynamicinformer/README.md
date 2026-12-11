@@ -138,7 +138,8 @@ Replaces how the registry builds informers. Pass it to either constructor. `With
 
 - Return a fresh, unstarted, non nil informer. The registry owns it and starts and stops it with the watch, so never return one from a long lived factory.
 - Set the key func, transform and indexers here, before `Run`. Every informer of the registry is built the same way, so a consumer that needs different ones uses its own registry.
-- List and watch through the `cli` it gets, pass it to `cache.ToListWatcherWithWatchListSemantics`, and use it only for this key. The registry wraps it to see a relist at the error's resource version. Without it, `IsWatchHealthy` returns only once that version moves, which on a quiet resource can take long. `cli` is that wrapper, never type assert it to the provider's client type.
+- List and watch through the `cli` it gets, and use it only for this key. The registry wraps it to see a relist at the error's resource version. Without it, `IsWatchHealthy` returns only once that version moves, which on a quiet resource can take long. `cli` is that wrapper, never type assert it to the provider's client type.
+- Wrap the ListWatch with `cache.ToListWatcherWithWatchListSemantics(lw, cli)`. A client that cannot stream lists (a fake client, for one) then gets plain lists, otherwise its informer never syncs.
 - The func runs while the registry holds its lock, like `ClientFor`. Keep it quick and never call back into the registry.
 - A returned error or a nil informer fails `EnsureWatchSet` for that call, rolls back the keys it added and releases the client. A panic propagates to the caller after the call is rolled back and the client released, like an error. A typed nil pointer is not detected and panics inside `Run`.
 

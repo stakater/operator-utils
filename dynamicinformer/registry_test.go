@@ -2624,6 +2624,120 @@ func TestListTrackingClient_ForwardsWatchListSupport(t *testing.T) {
 	}
 }
 
+// An InformerFunc that does not list through cli still recovers once the version moves.
+func TestIsWatchHealthy_UntrackedInformerWaitsForNewerRV(t *testing.T) {
+	s := &scriptedListWatch{listRV: "1"}
+	reg, _ := startScripted(t, s, func(_ dynamic.Interface, key WatchKey, resync time.Duration) (cache.SharedIndexInformer, error) {
+		return s.informerFunc(scriptedClient{s: s}, key, resync)
+	})
+	waitUntil(t, "synced", reg.HasSynced)
+	waitUntil(t, "watch open", func() bool { return s.lastWatch() != nil })
+	first := s.lastWatch()
+
+	s.setList(errForbidden, "1")
+	expireWatch(first)
+	waitUntil(t, "unhealthy", func() bool { return !reg.IsWatchHealthy() })
+
+	s.setList(nil, "1")
+	waitUntil(t, "relisted and watching", func() bool {
+		lists, _ := s.counts()
+		return lists >= 2 && s.lastWatch() != first
+	})
+	if reg.IsWatchHealthy() {
+		t.Fatal("an untracked relist at the error's resource version must not clear it")
+	}
+
+	bookmark := &unstructured.Unstructured{}
+	bookmark.SetResourceVersion("2")
+	s.lastWatch().Action(watch.Bookmark, bookmark)
+	waitUntil(t, "healthy after a newer bookmark", reg.IsWatchHealthy)
+}
+
+func TestListTrackingClient_ClearsClusterWideAndNamespacedLists(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		list func(dynamic.NamespaceableResourceInterface) error
+	}{
+		{name: "cluster wide", list: func(r dynamic.NamespaceableResourceInterface) error {
+			_, err := r.List(context.Background(), metav1.ListOptions{})
+			return err
+		}},
+		{name: "namespaced", list: func(r dynamic.NamespaceableResourceInterface) error {
+			_, err := r.Namespace("default").List(context.Background(), metav1.ListOptions{})
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			errorRV := &atomic.Pointer[string]{}
+			rv := "1"
+			errorRV.Store(&rv)
+			cli := listTrackingClient{Interface: scriptedClient{s: &scriptedListWatch{listRV: "1"}}, errorRV: errorRV}
+			if err := tc.list(cli.Resource(configmapsGVR)); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if errorRV.Load() != nil {
+				t.Error("expected a list at the error's resource version to clear it")
+			}
+		})
+	}
+}
+
+// neverClosingWatch ignores Stop and never closes its channel, the worst a wrapped watch can do.
+type neverClosingWatch struct {
+	events  chan watch.Event
+	stopped atomic.Bool
+}
+
+func (w *neverClosingWatch) ResultChan() <-chan watch.Event { return w.events }
+func (w *neverClosingWatch) Stop()                          { w.stopped.Store(true) }
+
+func newStreamedTrackedWatch(t *testing.T, incoming watch.Interface) watch.Interface {
+	t.Helper()
+	sendInitialEvents := true
+	w, err := trackWatch(&atomic.Pointer[string]{}, metav1.ListOptions{SendInitialEvents: &sendInitialEvents}, incoming, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	return w
+}
+
+// waitClosed drains w until its result channel closes.
+func waitClosed(t *testing.T, w watch.Interface) {
+	t.Helper()
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case _, ok := <-w.ResultChan():
+			if !ok {
+				return
+			}
+		case <-timeout:
+			t.Fatal("result channel not closed")
+		}
+	}
+}
+
+// The reflector stopped reading: Stop ends the proxy even while it holds an event and the wrapped watch stays open.
+func TestTrackedWatch_StopWithoutReaderClosesResult(t *testing.T) {
+	incoming := &neverClosingWatch{events: make(chan watch.Event, 1)}
+	w := newStreamedTrackedWatch(t, incoming)
+	incoming.events <- watch.Event{Type: watch.Added, Object: &unstructured.Unstructured{}}
+	waitUntil(t, "event taken by the proxy", func() bool { return len(incoming.events) == 0 })
+
+	w.Stop()
+	if !incoming.stopped.Load() {
+		t.Error("expected Stop to stop the wrapped watch")
+	}
+	waitClosed(t, w)
+}
+
+func TestTrackedWatch_ClosedWrappedClosesResult(t *testing.T) {
+	incoming := watch.NewFake()
+	w := newStreamedTrackedWatch(t, incoming)
+	incoming.Stop()
+	waitClosed(t, w)
+}
+
 // client-go's default handler does not log an expired list as an error, the reflector already retried from the latest version.
 func TestIsWatchHealthy_ExpiredListStaysHealthy(t *testing.T) {
 	s := &scriptedListWatch{listRV: "1"}

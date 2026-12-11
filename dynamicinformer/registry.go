@@ -168,11 +168,12 @@ func newRegistration(key WatchKey, consumerID string, entry *WatchEntry) *WatchR
 // here, before Run. The registry sets the watch error handler, one set here is
 // replaced.
 //
-// List and watch through cli, and pass it to cache.ToListWatcherWithWatchListSemantics,
-// and use it only for this key: IsWatchHealthy watches its lists to see a relist at the
-// error's resource version, otherwise health returns only once that version moves.
-// cli is a wrapper around the provider's client, so never type assert it to the
-// provider's type.
+// List and watch through cli and use it only for this key: IsWatchHealthy watches its
+// lists, otherwise health returns only once the error's resource version moves. cli
+// wraps the provider's client, so never type assert it to the provider's type.
+//
+// Wrap the ListWatch with cache.ToListWatcherWithWatchListSemantics(lw, cli), so a
+// client that cannot stream lists gets plain ones, otherwise its informer never syncs.
 //
 // It is called while the registry holds its lock, so it must be quick and must not
 // call back into the registry. A returned error or nil informer fails
