@@ -103,8 +103,8 @@ type WatchRegistration struct {
 }
 
 // IsWatchHealthy reports whether the informer's cache is current. It turns false when a list or watch
-// fails and true again once the informer passes that error's resource version: the next list with a newer
-// resource version, or a later event or bookmark. A relist at the same resource version stays false.
+// fails and true again once a list, or a streamed list, completes at that error's resource version, or the
+// informer passes it: a list with a newer resource version, or a later event or bookmark.
 // HasSynced is not affected, so read the cache for decisions only when HasSynced() && IsWatchHealthy().
 // Shared by every consumer of the key.
 //
@@ -167,6 +167,13 @@ func newRegistration(key WatchKey, consumerID string, entry *WatchEntry) *WatchR
 // started and stopped with the watch. Set the key func, transform and indexers
 // here, before Run. The registry sets the watch error handler, one set here is
 // replaced.
+//
+// List and watch through cli and use it only for this key: IsWatchHealthy watches its
+// lists, otherwise health returns only once the error's resource version moves. cli
+// wraps the provider's client, so never type assert it to the provider's type.
+//
+// Wrap the ListWatch with cache.ToListWatcherWithWatchListSemantics(lw, cli), so a
+// client that cannot stream lists gets plain ones, otherwise its informer never syncs.
 //
 // It is called while the registry holds its lock, so it must be quick and must not
 // call back into the registry. A returned error or nil informer fails
@@ -462,7 +469,8 @@ func (r *WatchRegistry) startWatchLocked(parentCtx context.Context, key WatchKey
 		}
 	}()
 
-	informer, err := r.newInformer(cli, key, r.resyncPeriod)
+	errorRV := &atomic.Pointer[string]{}
+	informer, err := r.newInformer(listTrackingClient{cli, errorRV}, key, r.resyncPeriod)
 	if err == nil && informer == nil {
 		err = errors.New("InformerFunc returned a nil informer")
 	}
@@ -470,7 +478,6 @@ func (r *WatchRegistry) startWatchLocked(parentCtx context.Context, key WatchKey
 		return nil, fmt.Errorf("failed to build informer for %v: %w", key, err)
 	}
 
-	errorRV := &atomic.Pointer[string]{}
 	if err := informer.SetWatchErrorHandlerWithContext(recordWatchError(key, informer, errorRV)); err != nil {
 		return nil, fmt.Errorf("failed to set watch error handler for %v: %w", key, err)
 	}
