@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -2717,18 +2718,42 @@ func waitClosed(t *testing.T, w watch.Interface) {
 	}
 }
 
-// The reflector stopped reading: Stop ends the proxy even while it holds an event and the wrapped watch stays open.
+// The reflector stopped reading: Stop must end the proxy with nobody draining it, whether it holds an
+// event or idles, and even when the wrapped watch never closes. synctest checks it without a reader,
+// a read would free a blocked send and hide a proxy that ignores Stop.
 func TestTrackedWatch_StopWithoutReaderClosesResult(t *testing.T) {
-	incoming := &neverClosingWatch{events: make(chan watch.Event, 1)}
-	w := newStreamedTrackedWatch(t, incoming)
-	incoming.events <- watch.Event{Type: watch.Added, Object: &unstructured.Unstructured{}}
-	waitUntil(t, "event taken by the proxy", func() bool { return len(incoming.events) == 0 })
+	for _, tc := range []struct {
+		name    string
+		pending bool
+	}{
+		{name: "blocked on send", pending: true},
+		{name: "idle"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				incoming := &neverClosingWatch{events: make(chan watch.Event, 1)}
+				w := newStreamedTrackedWatch(t, incoming)
+				if tc.pending {
+					incoming.events <- watch.Event{Type: watch.Added, Object: &unstructured.Unstructured{}}
+				}
+				synctest.Wait()
 
-	w.Stop()
-	if !incoming.stopped.Load() {
-		t.Error("expected Stop to stop the wrapped watch")
+				w.Stop()
+				if !incoming.stopped.Load() {
+					t.Error("expected Stop to stop the wrapped watch")
+				}
+				synctest.Wait()
+				select {
+				case _, ok := <-w.ResultChan():
+					if ok {
+						t.Fatal("the proxy delivered an event after Stop")
+					}
+				default:
+					t.Fatal("result channel not closed")
+				}
+			})
+		})
 	}
-	waitClosed(t, w)
 }
 
 func TestTrackedWatch_ClosedWrappedClosesResult(t *testing.T) {
