@@ -32,6 +32,7 @@ import (
 	"go.opentelemetry.io/otel/exporters/stdout/stdoutmetric"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/exemplar"
 
 	"github.com/stakater/operator-utils/observability/pkg/bridge"
 	"github.com/stakater/operator-utils/observability/pkg/resource"
@@ -148,7 +149,7 @@ func New(ctx context.Context, cfg Config) (*Publisher, error) {
 		log.Info("no metric readers configured; custom metrics will not be exported")
 	}
 
-	opts := []sdkmetric.Option{sdkmetric.WithResource(res)}
+	opts := []sdkmetric.Option{sdkmetric.WithResource(res), observableExemplarViews()}
 	for _, r := range readerList {
 		opts = append(opts, sdkmetric.WithReader(r))
 	}
@@ -206,4 +207,28 @@ func namedLogger(l logr.Logger) logr.Logger {
 		return logr.Discard()
 	}
 	return l.WithName("observability")
+}
+
+// observableExemplarViews caps the exemplar reservoir of observable
+// instruments at one. The SDK sizes the default reservoir by NumCPU and,
+// because observable aggregations reset on every collection, allocates it
+// afresh for every series on every collection. Callbacks carry no span, so
+// those reservoirs never hold an exemplar: at 10k objects x 6 series that
+// was hundreds of MB of garbage per scrape on a many-core node.
+func observableExemplarViews() sdkmetric.Option {
+	one := func(sdkmetric.Aggregation) exemplar.ReservoirProvider {
+		return exemplar.FixedSizeReservoirProvider(1)
+	}
+	var views []sdkmetric.View
+	for _, kind := range []sdkmetric.InstrumentKind{
+		sdkmetric.InstrumentKindObservableCounter,
+		sdkmetric.InstrumentKindObservableUpDownCounter,
+		sdkmetric.InstrumentKindObservableGauge,
+	} {
+		views = append(views, sdkmetric.NewView(
+			sdkmetric.Instrument{Kind: kind},
+			sdkmetric.Stream{ExemplarReservoirProviderSelector: one},
+		))
+	}
+	return sdkmetric.WithView(views...)
 }

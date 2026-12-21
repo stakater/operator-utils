@@ -180,8 +180,10 @@ section of [configuration.md](configuration.md) for the escape hatch.
 
 ## What is *not* supported
 
-- **Observable / async instruments.** No observable counters, observable
-  gauges, or observable up-down counters. Only synchronous instruments.
+- **Observable / async instruments on `CustomMetrics`.** `CustomMetrics`
+  hands out synchronous instruments only. For per-object state whose
+  series must vanish with the object, use [objstate](objstate.md), which
+  is built on observable instruments.
 - **UpDownCounter.** The Gauge interface covers most use cases that
   would otherwise want an `UpDownCounter`.
 - **Float64Counter / Int64Histogram.** Counters are int64-only;
